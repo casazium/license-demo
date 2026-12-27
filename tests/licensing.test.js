@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import crypto from 'node:crypto';
 import { MAX_DAYS_OFFLINE, createLicensing } from '../main/licensing.js';
+import { CasaziumLicenseClient } from '@casazium/license-sdk';
 import { classifyError, createRecordingFetch, mask } from '../main/calls.js';
 
 const PRODUCT = 'product-uuid-1';
@@ -459,7 +460,52 @@ describe('classifyError', () => {
     [httpError(429), 'unreachable'],
     [httpError(500), 'unreachable'],
     [new TypeError('fetch failed'), 'unreachable'],
+    [httpError(408, 'Request Timeout'), 'unreachable'],
   ])('%s -> %s', (err, kind) => expect(classifyError(err)).toBe(kind));
+
+  // The real SDK's errors, so a change in how it words them shows up here.
+  test.each([
+    [404, '404 page not found\n', 'unreachable'],
+    [404, '<html>Not Found</html>', 'unreachable'],
+    [403, '<html>403 Forbidden</html>', 'unreachable'],
+    [403, '{"message":"Forbidden"}', 'unreachable'],
+    [403, '{"error":{"code":1020}}', 'unreachable'],
+    [401, '', 'unreachable'],
+    [403, '{"error":"Forbidden","statusCode":403}', 'unreachable'],
+    [400, '{"error":"Bad Request","message":"not JSON"}', 'unreachable'],
+    [404, '{"error":"Not Found","statusCode":404}', 'unreachable'],
+    [403, '{"error":"License is not active"}', 'refused'],
+    [404, '{"error":"License key not found"}', 'refused'],
+  ])('a %i answering %j is %s', async (status, body, kind) => {
+    const fetch = createRecordingFetch({ baseFetch: async () => new Response(body, { status }), onCall: () => {} });
+    const client = new CasaziumLicenseClient({ baseUrl: 'https://l.example.test/v1', retries: 0, fetch });
+    const err = await client.verifyKey('KEY-1', PRODUCT).catch((e) => e);
+    expect(err.status).toBe(status);
+    expect(classifyError(err)).toBe(kind);
+  });
+});
+
+describe('an answer that is not the license server\'s', () => {
+  // What the SDK throws for a proxy's plain-text error page.
+  const proxyError = (status) => Object.assign(new Error(`verifyKey failed with ${status}`), { status });
+
+  test.each([403, 404])('a proxy\'s %i at launch keeps the offline file, and the app keeps working', async (status) => {
+    const { licensing, store } = await activated({ verifyKey: async () => Promise.reject(proxyError(status)) });
+    expect(await licensing.launchCheck()).toMatchObject({ state: 'offline', valid: true });
+    expect(store.vault.get().offlineFile.signature).toBe('sig');
+  });
+
+  test('a real refusal at launch still drops it', async () => {
+    const { licensing, store } = await activated({ verifyKey: async () => Promise.reject(httpError(403, 'License is not active')) });
+    expect(await licensing.launchCheck()).toMatchObject({ state: 'refused', status: 403 });
+    expect(store.vault.get().offlineFile).toBeNull();
+  });
+
+  test('a proxy\'s 404 on deactivate keeps the license, so the seat can still be freed', async () => {
+    const { licensing, store } = await activated({ deactivate: async () => Promise.reject(proxyError(404)) });
+    await expect(licensing.deactivate()).rejects.toThrow('failed with 404');
+    expect(store.vault.get()).toMatchObject({ key: 'KEY-1', token: 'tok-1' });
+  });
 });
 
 describe('the recording fetch', () => {

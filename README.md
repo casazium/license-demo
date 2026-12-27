@@ -97,9 +97,10 @@ Free plan is enough, and you can point this app at it.
   launch check, the offline file, deactivation and usage. No Electron in
   it, so you can read it on its own.
 - [`main/calls.js`](main/calls.js) - the `fetch` the SDK calls through:
-  a timeout, the call log, and how errors are classified (a 4xx other
-  than 429 is the server saying no; anything else means "no answer", and
-  the offline file decides).
+  a timeout, the call log, and how errors are classified (a 4xx
+  in the license server's own words is the server saying no; anything else,
+  such as a proxy's error page, means "no answer", and the offline file
+  decides).
 - [`main/main.js`](main/main.js) - the Electron main process. The
   licensing runs here, never in the page.
 - [`preload/preload.cjs`](preload/preload.cjs) - the only calls the page

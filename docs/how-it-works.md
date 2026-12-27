@@ -161,10 +161,16 @@ in `calls.js` turns that into the one question the app cares about:
 | | Means |
 | --- | --- |
 | 404 ending `: Not Found` | **Unreachable**: the server doesn't have that route. |
-| any other 4xx, except 429 | **Refused**: the server answered no. Believe it. |
-| 429, 5xx, no status | **Unreachable**: no usable answer. Fall back to the offline file. |
+| 4xx with no message, or only the status's name (`Forbidden`) | **Unreachable**: a proxy or firewall answered instead. |
+| any other 4xx, except 408 and 429 | **Refused**: the server answered no. Believe it. |
+| 408, 429, 5xx, no status | **Unreachable**: no usable answer. Fall back to the offline file. |
 
-A 429 means "slow down", not "no". A 404 whose message ends `: Not Found`
+A 429 means "slow down", not "no". The license server always says why it
+refuses, and the SDK puts that after the status (`verifyKey failed with
+403: License is not active`). A 4xx with nothing after the status came from
+something else, such as a proxy that answers a plain 404 while the server
+restarts, so it says nothing about the license. Nor does a bare status name
+like `Forbidden`, which is what a gateway's JSON error page says. A 404 whose message ends `: Not Found`
 comes from a server URL missing `/v1`, or a server older than the SDK
 needs (SDK 0.5.0's exports need License Server 1.21.0); a refused key says
 `License key not found`. Treating the first as refused would drop a good
