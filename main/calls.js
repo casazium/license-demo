@@ -68,12 +68,34 @@ export function createRecordingFetch({ baseFetch, timeoutMs = 5000, onCall, secr
   };
 }
 
+// The standard names of 4xx statuses.
+const STATUS_PHRASES = new Set([
+  'bad request',
+  'unauthorized',
+  'forbidden',
+  'not found',
+  'method not allowed',
+  'not acceptable',
+  'proxy authentication required',
+  'request timeout',
+  'payload too large',
+  'content too large',
+  'request entity too large',
+  'uri too long',
+  'unsupported media type',
+  'misdirected request',
+  'too many requests',
+  'request header fields too large',
+]);
+
 /**
  * What an SDK error means for the app. The SDK puts the HTTP status on
  * `err.status` (0.4.0+); a network failure or timeout has none.
- *   refused     - the server answered no (a 4xx other than 429)
+ *   refused     - the license server answered no: a 4xx with its own
+ *                 error message, other than 408 and 429
  *   unreachable - no usable answer: offline, timed out, rate limited, a
- *                 server error, or a server without the route
+ *                 server error, a server without the route, or an answer
+ *                 from something else on the way (a proxy, a firewall)
  */
 export function classifyError(err) {
   const status = err?.status;
@@ -83,7 +105,17 @@ export function classifyError(err) {
   // says "License key not found". Treating it as refused would drop a good
   // offline file at launch, and forget a key whose seat is still taken.
   if (status === 404 && /: Not Found$/.test(err?.message ?? '')) return 'unreachable';
-  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429) return 'refused';
+  // The SDK adds the server's own message after the status ("verifyKey
+  // failed with 403: License is not active"). Without one, something else
+  // answered: a proxy's plain-text 404 while the server restarts, say, or a
+  // firewall's 403. That says nothing about the license.
+  // Nor does a message that is only the status's name ("Forbidden"): that's
+  // a gateway's JSON error page, or the server's web framework.
+  const said = /failed with \d+: ([^]+)$/.exec(err?.message ?? '')?.[1].trim().toLowerCase();
+  const fromServer = Boolean(said) && said !== '[object object]' && !STATUS_PHRASES.has(said);
+  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return fromServer ? 'refused' : 'unreachable';
+  }
   // The SDK's own checks on a response the server sent successfully: the
   // license is for another product. A real answer, not a network problem.
   if (status === undefined && /product_uuid mismatch/.test(err?.message ?? '')) return 'refused';
