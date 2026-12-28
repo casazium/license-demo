@@ -1,12 +1,13 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import crypto from 'node:crypto';
 import { MAX_DAYS_OFFLINE, createLicensing } from '../main/licensing.js';
-import { CasaziumLicenseClient } from '@casazium/license-sdk';
-import { classifyError, createRecordingFetch, mask } from '../main/calls.js';
+import { CasaziumLicenseClient, isRefusal } from '@casazium/license-sdk';
+import { createRecordingFetch, mask } from '../main/calls.js';
 
 const PRODUCT = 'product-uuid-1';
 const DAY = 24 * 60 * 60 * 1000;
-const httpError = (status, message = 'refused') => Object.assign(new Error(`failed with ${status}: ${message}`), { status });
+// An error as the SDK makes it for an answer with the server's own message.
+const httpError = (status, message = 'refused') => Object.assign(new Error(`failed with ${status}: ${message}`), { status, serverError: message });
 const offlineFile = (key = 'KEY-1', extra = {}) => ({ license: { key, tier: 'pro', expires_at: '2099-01-01T00:00:00.000Z', ...extra }, signature: 'sig' });
 
 // In-memory stand-ins for the app's storage.
@@ -88,6 +89,11 @@ describe('activate', () => {
     expect(await licensing.activate('KEY-1')).toMatchObject({ outcome: 'refused', status: 403 });
     expect(client.calls.some((c) => c[0] === 'activate')).toBe(false);
     expect(store.vault.get()).toBeNull();
+  });
+
+  test('no answer is an error, not a refused key', async () => {
+    const { licensing } = setup({ verifyKey: async () => Promise.reject(new TypeError('fetch failed')) });
+    await expect(licensing.activate('KEY-1')).rejects.toThrow('fetch failed');
   });
 
   test('a key for another product takes no seat', async () => {
@@ -322,6 +328,23 @@ describe('seats - demo only', () => {
     expect([...active.keys()]).toEqual(['machine-1']);
   });
 
+  test('no answer while simulating a machine is an error, not "every seat is taken"', async () => {
+    const { licensing, client } = await withSeats();
+    client.activate = async () => Promise.reject(new TypeError('fetch failed'));
+    await expect(licensing.simulateAnotherMachine()).rejects.toThrow('fetch failed');
+  });
+
+  test('no answer while freeing the simulated machines keeps their tokens; a refusal forgets them', async () => {
+    const { licensing, client } = await withSeats();
+    await licensing.simulateAnotherMachine();
+    client.deactivate = async () => Promise.reject(new TypeError('fetch failed'));
+    await expect(licensing.freeSimulatedMachines()).rejects.toThrow('fetch failed');
+    expect(licensing.status().simulatedMachines).toBe(1);
+    client.deactivate = async () => Promise.reject(httpError(404, 'License key not found'));
+    expect(await licensing.freeSimulatedMachines()).toEqual({ outcome: 'freed', count: 1 });
+    expect(licensing.status().simulatedMachines).toBe(0);
+  });
+
   test("this machine's seat freed elsewhere: seat_freed, and reactivate fixes it", async () => {
     const { licensing } = await withSeats();
     await licensing.simulateAnotherMachine();
@@ -398,6 +421,24 @@ describe("the demo server's seed.json - demo only", () => {
     expect(fetched).toEqual(['https://demo.example.test/seed.json']);
   });
 
+  test("a helper that never answers doesn't hold up the app", async () => {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => realTimeout(10));
+    try {
+      const licensing = createLicensing({
+        createClient: () => fakeClient(),
+        ...memory(),
+        settings: () => ({ serverUrl: 'https://l.example.test/v1', productUuid: PRODUCT, helperUrl: 'https://demo.example.test' }),
+        instanceId: () => 'machine-1',
+        fetch: (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))),
+      });
+      await expect(licensing.loadSeed()).rejects.toThrow(/timeout/);
+      expect(timeout).toHaveBeenCalledWith(5000);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   test('a seed for another server is loaded but marked as not matching', async () => {
     const { licensing } = withSeed({}, { ...SEED, server_url: 'https://other.example.test/v1' });
     expect((await licensing.loadSeed()).matchesSettings).toBe(false);
@@ -421,6 +462,12 @@ describe("the demo server's seed.json - demo only", () => {
     await licensing.loadSeed();
     expect(await licensing.tryDemoKey('revoked')).toMatchObject({ keyHint: '…0001', online: { state: 'refused', status: 403 }, offline: { valid: true } });
     expect(client.calls.some((c) => c[0] === 'activate')).toBe(false);
+  });
+
+  test('no answer for a demo key is unreachable, not refused', async () => {
+    const { licensing } = withSeed({ verifyKey: async () => Promise.reject(new TypeError('fetch failed')) });
+    await licensing.loadSeed();
+    expect((await licensing.tryDemoKey('revoked')).online).toMatchObject({ state: 'unreachable' });
   });
 
   test('business: verified online, with its tier; it has no file', async () => {
@@ -448,40 +495,27 @@ describe("the demo server's seed.json - demo only", () => {
   });
 });
 
-describe('classifyError', () => {
+describe('which answers are a refusal', () => {
+  // The real SDK, through the app's own fetch: that fetch must pass the
+  // answer on whole for the SDK to tell them apart.
   test.each([
-    [httpError(400), 'refused'],
-    [httpError(403), 'refused'],
-    [httpError(404), 'refused'],
-    [httpError(404, 'License key not found'), 'refused'],
-    // A server older than SDK 0.5.0 needs: the export route is missing.
-    [httpError(404, 'Not Found'), 'unreachable'],
-    [new Error('verifyKey: license belongs to a different product (product_uuid mismatch)'), 'refused'],
-    [httpError(429), 'unreachable'],
-    [httpError(500), 'unreachable'],
-    [new TypeError('fetch failed'), 'unreachable'],
-    [httpError(408, 'Request Timeout'), 'unreachable'],
-  ])('%s -> %s', (err, kind) => expect(classifyError(err)).toBe(kind));
-
-  // The real SDK's errors, so a change in how it words them shows up here.
-  test.each([
-    [404, '404 page not found\n', 'unreachable'],
-    [404, '<html>Not Found</html>', 'unreachable'],
-    [403, '<html>403 Forbidden</html>', 'unreachable'],
-    [403, '{"message":"Forbidden"}', 'unreachable'],
-    [403, '{"error":{"code":1020}}', 'unreachable'],
-    [401, '', 'unreachable'],
-    [403, '{"error":"Forbidden","statusCode":403}', 'unreachable'],
-    [400, '{"error":"Bad Request","message":"not JSON"}', 'unreachable'],
-    [404, '{"error":"Not Found","statusCode":404}', 'unreachable'],
-    [403, '{"error":"License is not active"}', 'refused'],
-    [404, '{"error":"License key not found"}', 'refused'],
-  ])('a %i answering %j is %s', async (status, body, kind) => {
+    [404, '404 page not found\n', false],
+    [404, '<html>Not Found</html>', false],
+    [403, '<html>403 Forbidden</html>', false],
+    [403, '{"message":"Forbidden"}', false],
+    [403, '{"error":{"code":1020}}', false],
+    [401, '', false],
+    [403, '{"error":"Forbidden","statusCode":403}', false],
+    [400, '{"error":"Bad Request","message":"not JSON"}', false],
+    [404, '{"error":"Not Found","statusCode":404}', false],
+    [403, '{"error":"License is not active"}', true],
+    [404, '{"error":"License key not found"}', true],
+  ])('a %i answering %j is a refusal: %s', async (status, body, refusal) => {
     const fetch = createRecordingFetch({ baseFetch: async () => new Response(body, { status }), onCall: () => {} });
     const client = new CasaziumLicenseClient({ baseUrl: 'https://l.example.test/v1', retries: 0, fetch });
     const err = await client.verifyKey('KEY-1', PRODUCT).catch((e) => e);
     expect(err.status).toBe(status);
-    expect(classifyError(err)).toBe(kind);
+    expect(isRefusal(err)).toBe(refusal);
   });
 });
 
@@ -499,6 +533,17 @@ describe('an answer that is not the license server\'s', () => {
     const { licensing, store } = await activated({ verifyKey: async () => Promise.reject(httpError(403, 'License is not active')) });
     expect(await licensing.launchCheck()).toMatchObject({ state: 'refused', status: 403 });
     expect(store.vault.get().offlineFile).toBeNull();
+  });
+
+  // A gateway's or sign-in page's 200, through the real SDK.
+  test.each(['{"status":"ok"}', '<html>Sign in to the Wi-Fi</html>'])('a 200 saying %s at launch keeps the offline file', async (body) => {
+    const fetch = createRecordingFetch({ baseFetch: async () => new Response(body, { status: 200 }), onCall: () => {} });
+    const real = new CasaziumLicenseClient({ baseUrl: 'https://l.example.test/v1', retries: 0, fetch });
+    for (const overrides of [{ verifyKey: (...args) => real.verifyKey(...args) }, { validate: (...args) => real.validate(...args) }]) {
+      const { licensing, store } = await activated(overrides);
+      expect(await licensing.launchCheck()).toMatchObject({ state: 'offline', valid: true });
+      expect(store.vault.get().offlineFile.signature).toBe('sig');
+    }
   });
 
   test('a proxy\'s 404 on deactivate keeps the license, so the seat can still be freed', async () => {
@@ -545,11 +590,39 @@ describe('the recording fetch', () => {
     expect(recorded[0].response).toMatch(/not shown/);
   });
 
+  test('an answer that has no body (204) is logged once and passed on', async () => {
+    const recorded = [];
+    const recordingFetch = createRecordingFetch({ baseFetch: async () => new Response(null, { status: 204 }), onCall: (c) => recorded.push(c) });
+    expect((await recordingFetch('https://l.example.test/v1/x')).status).toBe(204);
+    expect(recorded.map((c) => [c.status, c.error])).toEqual([[204, undefined]]);
+  });
+
   test('records a network failure, and still throws it', async () => {
     const recorded = [];
     const recordingFetch = createRecordingFetch({ baseFetch: async () => Promise.reject(new TypeError('fetch failed')), onCall: (c) => recorded.push(c) });
     await expect(recordingFetch('https://l.example.test/v1/verify-license', { method: 'POST', body: '{}' })).rejects.toThrow('fetch failed');
     expect(recorded[0].error).toBe('fetch failed');
+  });
+
+  test("the SDK's timeout ends the request, and the log says so", async () => {
+    const recorded = [];
+    let aborted = false;
+    // Never answers; when aborted, throws a vague error as Electron's does.
+    const baseFetch = (url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(new Error('This operation was aborted'));
+      });
+    });
+    const fetch = createRecordingFetch({ baseFetch, onCall: (c) => recorded.push(c) });
+    const client = new CasaziumLicenseClient({ baseUrl: 'https://l.example.test/v1', retries: 0, timeoutMs: 20, fetch });
+    const err = await client.verifyKey('KEY-1', PRODUCT).catch((e) => e);
+    expect(err.name).toBe('TimeoutError');
+    expect(isRefusal(err)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(aborted).toBe(true);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].error).toBe('no answer within 0.02 s');
   });
 
   test('mask keeps only the last four characters', () => {
