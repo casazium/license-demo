@@ -3,8 +3,8 @@
 This app is a small, real integration of
 [Casazium License Server](https://casazium.com) through its public SDK,
 [`@casazium/license-sdk`](https://www.npmjs.com/package/@casazium/license-sdk)
-(0.6.0 or later, which needs License Server 1.35.0 or later for its key
-sets). Everything
+(0.7.0 or later for `isRefusal` and its timeouts; its key sets need
+License Server 1.35.0 or later). Everything
 below maps to code you can copy. The parts that only exist so one computer can show what several would are marked
 **demo only** - leave them out of a real app.
 
@@ -26,7 +26,7 @@ below maps to code you can copy. The parts that only exist so one computer can s
 | File | Runs in | What it does |
 | --- | --- | --- |
 | [`main/licensing.js`](../main/licensing.js) | main process | **All of the licensing.** No Electron in it: its storage, machine id and `fetch` are passed in, so it can be read and tested on its own. |
-| [`main/calls.js`](../main/calls.js) | main process | The `fetch` the SDK calls through (a timeout, and the call log), and `classifyError`. |
+| [`main/calls.js`](../main/calls.js) | main process | The `fetch` the SDK calls through, for the call log. |
 | [`main/main.js`](../main/main.js) | main process | The window and its security settings, and the handlers the page can call. |
 | [`main/store.js`](../main/store.js) | main process | Encrypted storage for the license and the key sets, plain JSON for settings. |
 | [`main/key-sets.json`](../main/key-sets.json) | main process | The hosted servers' key sets, saved at build time by [`scripts/update-key-sets.mjs`](../scripts/update-key-sets.mjs). |
@@ -121,7 +121,7 @@ offline forever:
   protection against someone who controls the machine.
 
 Every good online check refreshes the file, so its terms follow the
-server's. Every refusal deletes it.
+server's. A refusal at the launch check deletes it.
 
 The **Act as if offline** switch skips the network, so you can see all
 this with Wi-Fi on.
@@ -154,33 +154,36 @@ doesn't reset by itself.
 
 ## Errors: refused or unreachable?
 
-From SDK 0.4.0, an error from a server response carries its HTTP status
-on `err.status`; a network failure or a timeout has none. `classifyError`
-in `calls.js` turns that into the one question the app cares about:
+When a call throws, the app cares about one question: did the license
+server say no, or was there no answer? The SDK's `isRefusal(err)` (0.7.0+)
+answers it:
 
-| | Means |
-| --- | --- |
-| 404 ending `: Not Found` | **Unreachable**: the server doesn't have that route. |
-| 4xx with no message, or only the status's name (`Forbidden`) | **Unreachable**: a proxy or firewall answered instead. |
-| any other 4xx, except 408 and 429 | **Refused**: the server answered no. Believe it. |
-| 408, 429, 5xx, no status | **Unreachable**: no usable answer. Fall back to the offline file. |
+| What happened | `isRefusal` | The app |
+| --- | --- | --- |
+| A 4xx with the server's own message, or a license for another product (`product_uuid mismatch`) | `true` | **Refused**: believe it. |
+| Offline, a timeout, 408, 429 or a 5xx | `false` | **No usable answer**: fall back to the offline file. |
+| A 4xx with no message, or only the status's name (`Forbidden`) | `false` | The same: a proxy or firewall answered instead. |
+| A 404 saying only `Not Found` | `false` | The same: the server doesn't have that route. |
+| A `200` that isn't the license server's | `false` | The same: a gateway or a sign-in page answered. |
 
 A 429 means "slow down", not "no". The license server always says why it
-refuses, and the SDK puts that after the status (`verifyKey failed with
-403: License is not active`). A 4xx with nothing after the status came from
-something else, such as a proxy that answers a plain 404 while the server
-restarts, so it says nothing about the license. Nor does a bare status name
-like `Forbidden`, which is what a gateway's JSON error page says. A 404 whose message ends `: Not Found`
-comes from a server URL missing `/v1`, or a server older than the SDK
-needs (SDK 0.5.0's exports need License Server 1.21.0); a refused key says
-`License key not found`. Treating the first as refused would drop a good
-offline file at launch, and forget a key whose seat is still taken. The
-SDK's own refusal of a license for another product (`product_uuid
-mismatch`) counts as refused too.
+refuses, so an answer without a reason says nothing about the license: a
+proxy that answers a plain 404 while the server restarts, for example. A
+404 saying only `Not Found` comes from a server URL missing `/v1`, or a
+server older than the SDK needs (SDK 0.5.0's exports need License Server
+1.21.0); a refused key says `License key not found`. Treating any of these
+as refused would drop a good offline file at launch, and forget a key
+whose seat is still taken.
 
-The SDK client is built with **one retry** rather than its default three,
-and the `fetch` it uses times out after 5 seconds - so a server that
-doesn't answer can't hold up the app's start for long.
+A refusal isn't always about the license itself: from `activate()` it can
+mean every seat is taken, and from `trackUsage()` that a limit is reached.
+So of all the refusals, only one at the launch check drops this app's
+offline file.
+
+The SDK gives up on an attempt after 5 seconds (3 when it fetches the key
+set). The client is built with
+**one retry** rather than its default three, so a server that doesn't
+answer holds up the app's start for about 10 seconds at most a call.
 
 ## Storage
 
@@ -285,8 +288,10 @@ work on two machines.
 
 ## Taking it into your app
 
-1. **Copy `main/licensing.js` and `main/calls.js`.** Delete the sections
-   marked DEMO ONLY.
+1. **Copy `main/licensing.js`.** Delete the sections marked DEMO ONLY.
+   `main/calls.js` is only for the call log; without it, give the SDK
+   Electron's `net.fetch`, which uses the system proxy settings:
+   `fetch: (url, init) => net.fetch(url, init)`.
 2. **On a Casazium-hosted server, ship its key set**: list your server in
    `scripts/update-key-sets.mjs` (its `SERVERS` are the hosted origins
    `CASAZIUM_HOSTED_ROOT_KEYS` has roots for), and pass the saved sets as

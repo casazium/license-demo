@@ -17,7 +17,7 @@
 // them out.
 
 import crypto from 'node:crypto';
-import { classifyError } from './calls.js';
+import { isRefusal } from '@casazium/license-sdk';
 
 // How long the app keeps working without reaching the server. The offline
 // file's own expiry is the license's (a perpetual license's file never
@@ -69,9 +69,9 @@ export function createLicensing({
   fetch = globalThis.fetch,
   now = () => Date.now(),
 }) {
-  // One retry, not the SDK's default three: with a 5-second timeout per
-  // attempt, a server that doesn't answer would otherwise hold up the
-  // launch check for 20 seconds before the offline fallback.
+  // One retry, not the SDK's default three: with its 5-second timeout per
+  // attempt, a server that doesn't answer holds up the launch check for
+  // about 10 seconds before the offline fallback, not 15.
   //
   // One client per server URL, kept while the URL stays the same: a client
   // with a key set remembers when it last fetched the set, so a new client
@@ -248,7 +248,7 @@ export function createLicensing({
     try {
       license = await client().verifyKey(trimmed, productUuid());
     } catch (err) {
-      if (classifyError(err) === 'refused') return { outcome: 'refused', message: err.message, status: err.status ?? null };
+      if (isRefusal(err)) return { outcome: 'refused', message: err.message, status: err.status ?? null };
       throw err;
     }
     // Read the vault before taking a seat: if it can't be read, fail now,
@@ -355,7 +355,7 @@ export function createLicensing({
       const publicKeyChanged = !(await checkPublicKeyUnchanged().catch(() => true));
       return { state: 'ok', license: describeLicense(license), publicKeyChanged };
     } catch (err) {
-      if (classifyError(err) === 'refused') {
+      if (isRefusal(err)) {
         // A real answer - revoked, expired, unknown key. Drop the offline
         // file, or going offline would undo the refusal.
         await update({ offlineFile: null });
@@ -375,7 +375,7 @@ export function createLicensing({
       try {
         await client().deactivate(key, t);
       } catch (err) {
-        if (classifyError(err) !== 'refused') throw err;
+        if (!isRefusal(err)) throw err;
       }
     };
     for (const machine of simulated) await free(machine.token).catch(() => {});
@@ -459,7 +459,7 @@ export function createLicensing({
       await update({ simulated: [...(record().simulated ?? []), { id, token: result.token }] });
       return { outcome: 'activated', machine };
     } catch (err) {
-      if (classifyError(err) === 'refused') return { outcome: 'refused', machine, message: err.message };
+      if (isRefusal(err)) return { outcome: 'refused', machine, message: err.message };
       throw err;
     }
   }
@@ -471,7 +471,7 @@ export function createLicensing({
       await client()
         .deactivate(saved.key, machine.token)
         .catch((err) => {
-          if (classifyError(err) !== 'refused') throw err;
+          if (!isRefusal(err)) throw err;
         });
     }
     await update({ simulated: [] });
@@ -503,7 +503,8 @@ export function createLicensing({
       state.update({ seed: null });
       return { loaded: false, reason: 'no_helper' };
     }
-    const res = await fetch(`${helperUrl.replace(/\/$/, '')}/seed.json`);
+    // Not an SDK call, so it needs a time limit of its own.
+    const res = await fetch(`${helperUrl.replace(/\/$/, '')}/seed.json`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw Object.assign(new Error(`seed.json: the demo helper answered ${res.status}`), { status: res.status });
     const seed = await res.json();
     const keysOk =
@@ -560,7 +561,7 @@ export function createLicensing({
       online = { state: 'ok', license: describeLicense(license) };
     } catch (err) {
       online =
-        classifyError(err) === 'refused'
+        isRefusal(err)
           ? { state: 'refused', status: err.status ?? null, message: err.message }
           : { state: 'unreachable', message: err.message };
     }
